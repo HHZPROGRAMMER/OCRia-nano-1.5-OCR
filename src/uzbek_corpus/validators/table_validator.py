@@ -215,6 +215,29 @@ def validate_table_against_source(table_text, ocr_text="", page_blocks=None):
             "detail": f"single_cell_rows={single_filled_rows}/{len(rows)}",
         })
 
+    # 2b. Detect merged header tokens (e.g. Case A p.280: `Topshiriqni Izoh` merged into one header cell)
+    hdr_joined = " | ".join(struct["headers"])
+    if any(len(h) >= 45 and re.search(r"\b(?:Izoh|Eslatma|Baho|Natija)\b", h) for h in struct["headers"]):
+        issues.append({
+            "code": "TABLE_HEADER_SPLIT_ERROR",
+            "severity": "vision",
+            "detail": f"merged_header={hdr_joined[:100]}",
+        })
+    # Detect misplaced instruction prose inside an empty-intended 'Izoh' / 'Eslatma' notes column
+    for c_idx, h in enumerate(struct["headers"]):
+        if re.fullmatch(r"(?:Izoh|Eslatma|Примечание|Notes?)\.?", h.strip(), re.IGNORECASE):
+            notes_vals = [r[c_idx] for r in rows if c_idx < len(r) and r[c_idx].strip()]
+            if notes_vals and any(len(v) >= 28 for v in notes_vals):
+                # Check if previous column (ko'rsatma / instruction) is mostly empty while notes has prose!
+                if c_idx > 0:
+                    prev_filled = sum(1 for r in rows if r[c_idx - 1].strip())
+                    if prev_filled == 0:
+                        issues.append({
+                            "code": "TABLE_MISPLACED_CELL_COLUMN",
+                            "severity": "vision",
+                            "detail": f"col={h} has prose while col={struct['headers'][c_idx - 1]} is empty",
+                        })
+
     # 3. Source comparison against OCR text (when provided)
     if ocr_text:
         full_restored = (
