@@ -1,0 +1,90 @@
+{
+  "type": "object",
+  "properties": {
+    "pages": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "page": {
+            "type": "integer"
+          },
+          "blocks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "heading",
+                    "paragraph",
+                    "table",
+                    "list",
+                    "formula",
+                    "caption",
+                    "footnote"
+                  ]
+                },
+                "text": {
+                  "type": "string"
+                }
+              },
+              "required": ["type", "text"],
+              "additionalProperties": false
+            }
+          },
+          "continues_from_previous": {
+            "type": "boolean"
+          },
+          "continues_to_next": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "page",
+          "blocks",
+          "continues_from_previous",
+          "continues_to_next"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "issues": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "page": {
+            "type": "integer"
+          },
+          "original": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "NEEDS_CONTEXT",
+              "NEEDS_ENCODING_RECOVERY",
+              "NEEDS_IMAGE_REVIEW",
+              "NEEDS_FORMULA_RECOVERY",
+              "NEEDS_TABLE_RECOVERY",
+              "SEMANTIC_CORRUPTED",
+              "ARTIFACT_REMOVED",
+              "INCOMPLETE",
+              "QUARANTINE"
+            ]
+          }
+        },
+        "required": [
+          "page",
+          "original",
+          "status"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": ["pages", "issues"],
+  "additionalProperties": false
+}
