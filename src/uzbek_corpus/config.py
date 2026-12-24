@@ -6,6 +6,19 @@ from pathlib import Path
 import jsonschema
 from dotenv import dotenv_values
 
+from uzbek_corpus.inference_concurrency import CORRECTION_SLOTS
+from uzbek_corpus.model_guard import (
+    ALLOWED_MODEL,
+    ALLOWED_MODEL_DISPLAY,
+    AUTOMATIC_MODEL_SWITCHING,
+    FAIL_CLOSED,
+    MODEL_FALLBACK_ALLOWED,
+    QWEN_REQUESTS_ALLOWED,
+    ZEHNMIND_V4_ALLOWED,
+    set_audit_path,
+    validate_model,
+)
+
 # Repository root (resolved reliably regardless of working directory)
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CONFIG_DIR = PROJECT_ROOT / "config"
@@ -27,21 +40,41 @@ DB = ROOT / "checkpoints/qwen_production_v7_4pages.sqlite"
 LOCK = ROOT / "checkpoints/qwen_production.lock"
 ORCHESTRATOR_LOCK = ROOT / "checkpoints/qwen_orchestrator.lock"
 
+QUALITY_DB = ROOT / "checkpoints/quality_pipeline_v1.sqlite"
+QUALITY_LOCK = ROOT / "checkpoints/quality_pipeline.lock"
+QUALITY_CANDIDATES_DIR = ROOT / "processed/quality_candidates_v1"
+
 CORRECTION_OUTPUT = ROOT / "processed/qwen_production_v7_4pages"
 TEXT_RECOVERY_OUTPUT = ROOT / "processed/qwen_recovery_production"
 VISION_RECOVERY_OUTPUT = ROOT / "processed/qwen_vision_recovery"
 SOURCE_EVIDENCE_OUTPUT = ROOT / "processed/source_evidence"
 SOURCE_AWARE_OUTPUT = ROOT / "processed/source_aware_recovery"
+COLUMN_RECOVERY_OUTPUT = ROOT / "processed/qwen_column_recovery"
 
 LOGS_DIR = ROOT / "logs/qwen_production"
 LIVE_STATS_PATH = LOGS_DIR / "live_worker_stats.json"
+API_AUDIT_PATH = LOGS_DIR / "zehnmind_v41_api_audit.jsonl"
+ZEHNMIND_CUMULATIVE_STATS_PATH = LOGS_DIR / "zehnmind_v41_cumulative_stats.json"
+set_audit_path(API_AUDIT_PATH)
 REPORTS_DIR = ROOT / "reports"
 FINAL_DATASET_DIR = ROOT / "final_dataset"
+MILESTONE_1M_DIR = FINAL_DATASET_DIR / "milestone_1m"
+MILESTONE_1M_DB = MILESTONE_1M_DIR / "export_checkpoint.sqlite"
+MILESTONE_1M_LOCK = ROOT / "checkpoints/milestone_1m_export.lock"
+MILESTONE_TARGET_PAGES = 1_000_000
+DEFAULT_LOCAL_TOKENIZER_CANDIDATES = [
+    "/home/intern/hasan_uzbek_ocr/models/Qwen4-35B-A3B-NVFP4",
+    "/home/intern/.cache/huggingface/hub/models--google--gemma-4-12B",
+    "/home/intern/.cache/huggingface/hub/models--Qwen--Qwen3-8B",
+]
 
-# Production constants
-MODEL = "qwen4-35b"
-DEFAULT_CONCURRENCY = 48
-ALLOWED_CONCURRENCIES = [16, 24, 32, 48]
+# Production constants — strictly locked to verified ZehnMind-26B V4.1
+MODEL = ALLOWED_MODEL
+REPORTED_CONTEXT_WINDOW = 131_072
+INITIAL_CONCURRENCY = 8
+DEFAULT_CONCURRENCY = CORRECTION_SLOTS
+ALLOWED_CONCURRENCIES = [4, 8, 12, 16, 24, 32, 40, 48]
+HISTORICAL_QWEN_CORRECTED_PAGES = 725_849
 MAX_PAGES_PER_JOB = 4
 MAX_CHARS_PER_JOB = 10_000
 MAX_TOKENS = 16_384
@@ -98,12 +131,20 @@ def load_api_config():
     if not url.endswith("/chat/completions"):
         url += "/chat/completions"
     models_url = url.removesuffix("/chat/completions") + "/models"
-    model = cfg.get("MODEL_NAME") or MODEL
+    # Intentionally ignore MODEL_NAME from .env / os.environ (which may contain qwen4-35b).
+    model = validate_model(ALLOWED_MODEL)
     return {
         "api_key": key,
         "chat_url": url,
         "models_url": models_url,
         "model": model,
+        "allowed_model": ALLOWED_MODEL,
+        "display_model": ALLOWED_MODEL_DISPLAY,
+        "qwen_requests_allowed": QWEN_REQUESTS_ALLOWED,
+        "zehnmind_v4_allowed": ZEHNMIND_V4_ALLOWED,
+        "model_fallback_allowed": MODEL_FALLBACK_ALLOWED,
+        "automatic_model_switching": AUTOMATIC_MODEL_SWITCHING,
+        "fail_closed": FAIL_CLOSED,
     }
 
 

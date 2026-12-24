@@ -1,0 +1,39 @@
+{
+  "normalization_policy": "U+02BB for Uzbek Oʻ/Gʻ and U+02BC for the tutuq sign. Protected technical and foreign-language punctuation is preserved.",
+  "versions": [
+    {
+      "version_id": "UNORM-v1.0",
+      "stage": "unicode_normalization",
+      "description": "Lexical Uzbek Oʻ/Gʻ and tutuq normalization with protected technical spans",
+      "engine_or_model": "uzbek_corpus.validators.text_normalizer",
+      "parent_version_id": "VAL-v3.0",
+      "git_commit": null,
+      "status": "ACTIVE",
+      "created_at": "2026-12-23 09:19:07",
+      "metadata": {
+        "og_letter_mark": "U+02BB",
+        "tutuq_sign": "U+02BC",
+        "encoding": "UTF-8 NFC",
+        "normalizer_sha256": "a612d25db952e566b47d4cb5b4e2fe97efbc631c007b5f6169887c20e1440c7f",
+        "unresolved_critical_issues": "exclude_with_provenance"
+      }
+    },
+    {
+      "version_id": "UNORM-v1.1",
+      "stage": "unicode_normalization",
+      "description": "Lexical Uzbek Oʻ/Gʻ and tutuq normalization with protected technical spans",
+      "engine_or_model": "uzbek_corpus.validators.text_normalizer",
+      "parent_version_id": "UNORM-v1.0",
+      "git_commit": null,
+      "status": "ACTIVE",
+      "created_at": "2026-12-23 09:22:26",
+      "metadata": {
+        "og_letter_mark": "U+02BB",
+        "tutuq_sign": "U+02BC",
+        "encoding": "UTF-8 NFC",
+        "normalizer_sha256": "a50e9a0f73e79f47a45d203aee07b95c8ed54a643d999a95ae528dc5b36b505b",
+        "unresolved_critical_issues": "exclude_with_provenance"
+      }
+    }
+  ]
+}

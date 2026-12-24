@@ -9,6 +9,14 @@ import unicodedata
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from uzbek_corpus.config import DB, FINAL_DATASET_DIR as DEFAULT_OUTPUT, QUALITY_DB, ROOT
+from uzbek_corpus.validators.block_classifier import (
+    SECTION_BOUNDARY_CLASSES,
+    classify_page_blocks,
+)
+from uzbek_corpus.validators.chemical_validator import evaluate_chemical_integrity
+from uzbek_corpus.validators.engineering_validator import evaluate_engineering_integrity
+from uzbek_corpus.validators.scientific_validator import evaluate_scientific_integrity
 from uzbek_corpus.validators.table_validator import validate_table
 from uzbek_corpus.validators.text_normalizer import (
     detect_corruption,
@@ -20,10 +28,6 @@ from uzbek_corpus.validators.text_normalizer import (
     validate_latex_formulas,
 )
 
-ROOT = Path("/mnt/external_ssd/OCR_llama_index")
-DB = ROOT / "checkpoints/qwen_production_v7_4pages.sqlite"
-DEFAULT_OUTPUT = ROOT / "final_dataset"
-
 NUM_SHARDS = 4
 TERMINAL_PUNCT = set(".!?…»\"”):;")
 
@@ -31,22 +35,36 @@ HARD_CORRUPTION_FLAGS = {
     "REPLACEMENT_CHARACTER",
     "PRIVATE_USE_CHARACTER",
     "INVALID_CONTROL_CHARACTER",
+    "MOJIBAKE_CORRUPTION",
     "UNBALANCED_DISPLAY_MATH",
     "UNBALANCED_INLINE_MATH",
     "UNBALANCED_MATH_BRACES",
     "UNBALANCED_LATEX_ENVIRONMENT",
+    "UNBALANCED_LEFT_RIGHT",
+    "INCOMPLETE_LATEX_FRAC",
+    "INCOMPLETE_LATEX_COMMAND",
+    "MISSING_SCRIPT_ARGUMENT",
+    "REPEATED_FORMULA_FRAGMENT",
+    "CORRUPTED_MATH_OPERATOR",
+    "CORRUPTED_FORMULA_SYMBOLS",
+    "SYMBOL_FONT_PUA_MATH",
+    "INVALID_LATEX_ESCAPE",
     "FORMULA_UNICODE_CORRUPTION",
     "EMPTY_FORMULA_BLOCK",
     "EMPTY_MATH_EXPRESSION",
 }
 
 
-def _load_best_candidates(conn):
+def _load_best_candidates(conn, *, job_ids=None):
     """
     Load accepted recovery candidates from candidate_decisions (preferring
     acceptance_v2 over acceptance_v1). Returns {(job_id, page): path_str}.
     """
     best = {}
+    if job_ids is not None and not job_ids:
+        return best
+    requested = tuple(job_ids or ())
+    scope = " AND job_id IN (" + ",".join("?" for _ in requested) + ")" if requested else ""
     try:
         rows = conn.execute("""
             SELECT engine_version, job_id, page, decision,
@@ -58,11 +76,11 @@ def _load_best_candidates(conn):
                   'AGREEMENT_CANDIDATE',
                   'TEXT_CANDIDATE'
               )
-        """).fetchall()
+        """ + scope, requested).fetchall()
     except sqlite3.OperationalError:
         return best
 
-    priority = {"acceptance_v1": 1, "acceptance_v2": 2}
+    priority = {"acceptance_v1": 1, "acceptance_v2": 2, "acceptance_v3": 3}
     chosen_prio = {}
 
     for ver, job_id, page, decision, sel_kind, details_json in rows:
@@ -72,7 +90,7 @@ def _load_best_candidates(conn):
             continue
         details = json.loads(details_json)
         cand_path = None
-        if ver == "acceptance_v2":
+        if ver in {"acceptance_v2", "acceptance_v3"}:
             sel = details.get("selected") or {}
             cand_path = sel.get("path")
         else:
@@ -87,36 +105,120 @@ def _load_best_candidates(conn):
                 "kind": sel_kind,
                 "decision": decision,
                 "engine_version": ver,
+                "source_verified": bool(details.get("source_verified")),
             }
             chosen_prio[key] = prio
 
     return best
 
 
-def _load_page_record(job_row, page_id, best_candidates):
+def _load_quality_candidates():
+    """
+    Load page-level quality triage & post-processed candidates from
+    `quality_pipeline_v1.sqlite` (read-only).
+    Returns {(job_id, page): {route, candidate_status, source_verified, candidate_path, remaining_reasons}}.
+    """
+    if not QUALITY_DB.is_file():
+        return {}
+    out = {}
+    try:
+        with sqlite3.connect(f"file:{QUALITY_DB}?mode=ro", uri=True, timeout=30) as qconn:
+            for row in qconn.execute("""
+                SELECT job_id, page, route, candidate_status, source_verified,
+                       candidate_path, remaining_reasons_json
+                FROM page_quality
+            """):
+                out[(row[0], row[1])] = {
+                    "route": row[2],
+                    "candidate_status": row[3],
+                    "source_verified": bool(row[4]),
+                    "candidate_path": row[5],
+                    "remaining_reasons": json.loads(row[6]) if row[6] else [],
+                }
+    except sqlite3.Error:
+        return {}
+    return out
+
+
+def _load_page_record(job_row, page_id, best_candidates, quality_map=None, mode="final"):
     """
     Load a single page dict {page, blocks, continues_from_previous, continues_to_next}
-    using the best selected recovery candidate if available, else main correction output.
+    respecting source-fidelity priority:
+      1. Accepted Vision/Source candidate from `candidate_decisions`
+      2. Deterministically post-processed candidate from `quality_candidates_v1`
+      3. Immutable main Qwen correction output
+    In 'final' mode, skips unresolved/quarantined pages when quality_map is present.
     """
-    cand = best_candidates.get((job_row["job_id"], page_id))
+    key = (job_row["job_id"], page_id)
+    cand = best_candidates.get(key)
+    qinfo = (quality_map or {}).get(key)
     source_kind = job_row["status"]
 
     if cand:
         data = json.loads(Path(cand["path"]).read_text(encoding="utf-8"))
+        # Support both Qwen/Vision result format and quality_candidates_v1 format
+        if "pages" in data and isinstance(data["pages"], dict) and str(page_id) in data["pages"]:
+            pg = data["pages"][str(page_id)].get("page")
+            if pg:
+                return pg, {
+                    "tier": f"{cand['engine_version']}:{cand['decision']}",
+                    "candidate_ref": cand["path"],
+                    "source_verified": cand.get("source_verified", False),
+                    "unresolved_issues": [],
+                }
         corrected = data.get("corrected", {})
         pages = corrected.get("pages", [])
         match = next((p for p in pages if p["page"] == page_id), None)
         if match:
-            return match, f"{cand['engine_version']}:{cand['decision']}"
+            return match, {
+                "tier": f"{cand['engine_version']}:{cand['decision']}",
+                "candidate_ref": cand["path"],
+                "source_verified": cand.get("source_verified", False),
+                "unresolved_issues": [],
+            }
+
+    if qinfo is not None:
+        if mode == "final" and qinfo["candidate_status"] not in {
+            "structurally_valid",
+            "source_verified",
+            "final_approved",
+        }:
+            return None, {"tier": f"skipped:{qinfo['candidate_status']}"}
+        cpath = qinfo.get("candidate_path")
+        if cpath and Path(cpath).is_file():
+            cdata = json.loads(Path(cpath).read_text(encoding="utf-8"))
+            pg_entry = (cdata.get("pages") or {}).get(str(page_id)) if isinstance(cdata.get("pages"), dict) else None
+            if pg_entry and pg_entry.get("page"):
+                return pg_entry["page"], {
+                    "tier": f"quality_v2:{qinfo['candidate_status']}",
+                    "candidate_ref": cpath,
+                    "source_verified": qinfo["source_verified"],
+                    "unresolved_issues": qinfo["remaining_reasons"],
+                }
+            # Also support column_recovery result.json format (corrected.pages[])
+            corr_pages = (cdata.get("corrected") or {}).get("pages") or []
+            col_match = next((p for p in corr_pages if p.get("page") == page_id), None)
+            if col_match:
+                return col_match, {
+                    "tier": f"column_recovery:{qinfo['candidate_status']}",
+                    "candidate_ref": cpath,
+                    "source_verified": qinfo["source_verified"],
+                    "unresolved_issues": qinfo["remaining_reasons"],
+                }
 
     out_path = job_row["output_path"]
     if not out_path or not Path(out_path).is_file():
-        return None, "missing_output"
+        return None, {"tier": "missing_output"}
 
     data = json.loads(Path(out_path).read_text(encoding="utf-8"))
     corrected = data.get("corrected", {})
     match = next((p for p in corrected.get("pages", []) if p["page"] == page_id), None)
-    return match, f"correction:{source_kind}"
+    return match, {
+        "tier": f"correction:{source_kind}",
+        "candidate_ref": out_path,
+        "source_verified": False,
+        "unresolved_issues": qinfo["remaining_reasons"] if qinfo else [],
+    }
 
 
 def _should_merge_cross_page(prev_page, cur_page, prev_block, cur_block):
@@ -198,12 +300,16 @@ def assemble_document_sections(doc_meta, ordered_pages, strict_soft_flags=False)
                 continue
             new_blocks.append({"type": btype, "text": txt})
 
+        enriched, _ = classify_page_blocks({"blocks": new_blocks})
         cleaned_pages.append({
             "page": pg["page"],
-            "blocks": new_blocks,
+            "blocks": enriched,
             "continues_from_previous": bool(pg.get("continues_from_previous", False)),
             "continues_to_next": bool(pg.get("continues_to_next", False)),
             "source_tier": pg.get("source_tier", "unknown"),
+            "candidate_ref": pg.get("candidate_ref"),
+            "source_verified": bool(pg.get("source_verified", False)),
+            "unresolved_issues": list(pg.get("unresolved_issues") or []),
         })
 
     # Step 2: Detect & remove genuine repeated running headers across the document
@@ -237,6 +343,9 @@ def assemble_document_sections(doc_meta, ordered_pages, strict_soft_flags=False)
             "headings": [],
             "pages": [],
             "source_tiers": set(),
+            "candidate_refs": set(),
+            "all_source_verified": True,
+            "unresolved_issues": set(),
             "discontinuities": [page_num] if discontinuity else [],
         }
 
@@ -261,8 +370,9 @@ def assemble_document_sections(doc_meta, ordered_pages, strict_soft_flags=False)
         for idx, blk in enumerate(blocks):
             btype = blk["type"]
 
-            # Start a new logical section on a heading when current section already has body content
-            if btype == "heading":
+            # Start a new logical section ONLY on true structural section boundaries
+            is_boundary = bool(blk.get("is_section_boundary")) or (blk.get("structural_role") in SECTION_BOUNDARY_CLASSES)
+            if btype == "heading" and is_boundary:
                 if current and any(b["type"] != "heading" for b in current["blocks"]):
                     _flush()
                 if current is None:
@@ -295,6 +405,12 @@ def assemble_document_sections(doc_meta, ordered_pages, strict_soft_flags=False)
             if not current["pages"] or current["pages"][-1] != page_num:
                 current["pages"].append(page_num)
             current["source_tiers"].add(pg["source_tier"])
+            if pg.get("candidate_ref"):
+                current["candidate_refs"].add(pg["candidate_ref"])
+            if not pg.get("source_verified"):
+                current["all_source_verified"] = False
+            for ui in pg.get("unresolved_issues") or []:
+                current["unresolved_issues"].add(ui)
 
         prev_page = pg
 
@@ -319,6 +435,28 @@ def assemble_document_sections(doc_meta, ordered_pages, strict_soft_flags=False)
 
             f_errs = validate_latex_formulas(txt, block_type=btype)
             hard_errors.extend(f_errs)
+
+        sci_sec = evaluate_scientific_integrity({"page": sec["pages"][0] if sec["pages"] else 0, "blocks": sec["blocks"]})
+        if sci_sec["has_critical_error"]:
+            for sf in sci_sec["flags"]:
+                if sf["reason"] in {
+                    "BROKEN_EQUATION_CHAIN", "UNDELIMITED_LATEX_IN_PROSE",
+                    "MEASUREMENT_UNIT_CORRUPTION", "TEMPERATURE_DEGREE_CORRUPTION",
+                    "SCIENTIFIC_NOTATION_CORRUPTION", "EXERCISE_CONTENT_INCOMPLETE",
+                    "EQUATION_NUMBER_MISSING", "CONTENT_COMPLETENESS_LOSS",
+                }:
+                    hard_errors.append(f"SCIENTIFIC:{sf['reason']}")
+
+        chem_sec = evaluate_chemical_integrity({"page": sec["pages"][0] if sec["pages"] else 0, "blocks": sec["blocks"]})
+        if chem_sec["has_critical_chemical_error"]:
+            for cf in chem_sec["flags"]:
+                hard_errors.append(f"CHEMICAL:{cf['reason']}")
+
+        eng_sec = evaluate_engineering_integrity({"page": sec["pages"][0] if sec["pages"] else 0, "blocks": sec["blocks"]})
+        if eng_sec["has_critical_engineering_error"]:
+            for ef in eng_sec["flags"]:
+                if ef["reason"] != "NUMERICAL_CONSISTENCY_CONFLICT" or not sec.get("source_confirmed_numerical_inconsistency"):
+                    hard_errors.append(f"ENGINEERING:{ef['reason']}")
 
             c_flags = detect_corruption(txt, block_type=btype)
             for cf in c_flags:
@@ -348,8 +486,10 @@ def assemble_document_sections(doc_meta, ordered_pages, strict_soft_flags=False)
             ]).encode("utf-8")
         ).hexdigest()[:24]
 
+        content_sha256 = hashlib.sha256(full_text.encode("utf-8")).hexdigest()
         provenance = {
             "section_id": section_id,
+            "content_sha256": content_sha256,
             "document_sha256": doc_meta["sha256"],
             "source": doc_meta["source"],
             "pdf_path": doc_meta["pdf_path"],
@@ -359,6 +499,9 @@ def assemble_document_sections(doc_meta, ordered_pages, strict_soft_flags=False)
             "headings": sec["headings"],
             "discontinuities": sec["discontinuities"],
             "source_tiers": sorted(sec["source_tiers"]),
+            "candidate_refs": sorted(sec["candidate_refs"])[:8],
+            "source_verified": bool(sec["all_source_verified"] and not hard_errors and not sec["unresolved_issues"]),
+            "unresolved_issues": sorted(sec["unresolved_issues"]),
             "hard_errors": hard_errors,
             "soft_flags": soft_flags,
             "characters": len(full_text),
@@ -435,10 +578,11 @@ def main():
 
     tokenizer = _load_tokenizer(args.tokenizer)
 
+    quality_map = _load_quality_candidates()
     allowed_statuses = (
-        ("validated", "processed")
-        if args.mode == "final"
-        else ("validated", "processed", "needs_recovery")
+        ("validated", "processed", "needs_recovery")
+        if (args.mode == "pilot-preview" or quality_map)
+        else ("validated", "processed")
     )
 
     with sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=60) as conn:
@@ -474,7 +618,18 @@ def main():
 
     all_accepted = []
     all_quarantined = []
+    seen_section_hashes = set()
+    seen_row_ids = set()
     global_stats = Counter()
+    # Prevent duplicating any section already exported in the 1M milestone checkpoint
+    try:
+        from uzbek_corpus.pipeline.milestone_exporter import load_previously_exported_sections
+        prev_hashes, prev_rids = load_previously_exported_sections()
+        seen_section_hashes.update(prev_hashes)
+        seen_row_ids.update(prev_rids)
+        global_stats["preloaded_previously_exported_sections"] = len(prev_hashes)
+    except Exception:
+        pass
     source_sections = Counter()
     soft_flag_totals = Counter()
     hard_error_totals = Counter()
@@ -484,12 +639,17 @@ def main():
         pages_by_num = {}
         for jrow in job_rows:
             for pid in json.loads(jrow["page_ids"]):
-                pg_obj, tier = _load_page_record(jrow, pid, best_candidates)
+                pg_obj, meta_info = _load_page_record(
+                    jrow, pid, best_candidates, quality_map=quality_map, mode=args.mode
+                )
                 if pg_obj is None:
-                    global_stats["missing_page_objects"] += 1
+                    global_stats[meta_info.get("tier", "missing_page_objects")] += 1
                     continue
                 pg_copy = dict(pg_obj)
-                pg_copy["source_tier"] = tier
+                pg_copy["source_tier"] = meta_info["tier"]
+                pg_copy["candidate_ref"] = meta_info.get("candidate_ref")
+                pg_copy["source_verified"] = meta_info.get("source_verified", False)
+                pg_copy["unresolved_issues"] = meta_info.get("unresolved_issues", [])
                 pages_by_num[pid] = pg_copy
 
         if not pages_by_num:
@@ -507,15 +667,22 @@ def main():
         global_stats.update(dstats)
 
         for s in acc:
+            csha = s["provenance"]["content_sha256"]
+            rid = s["provenance"].get("row_id")
+            if csha in seen_section_hashes or (rid and rid in seen_row_ids):
+                global_stats["duplicate_sections_skipped"] += 1
+                continue
+            seen_section_hashes.add(csha)
+            if rid:
+                seen_row_ids.add(rid)
             source_sections[doc_meta[sha]["source"]] += 1
             for sf in s["provenance"]["soft_flags"]:
                 soft_flag_totals[sf] += 1
+            all_accepted.append(s)
         for s in quar:
             for he in s["provenance"]["hard_errors"]:
                 hard_error_totals[he] += 1
-
-        all_accepted.extend(acc)
-        all_quarantined.extend(quar)
+            all_quarantined.append(s)
 
     # Write 4 row-balanced JSONL shards (row-count difference <= 1, never split sections)
     shard_paths = [

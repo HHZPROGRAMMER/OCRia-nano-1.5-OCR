@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "uzbek-corpus"
+version = "1.0.0"
+description = "Uzbek Pretraining Corpus OCR, Qwen4-35B Correction, Vision Recovery, and Section Assembly Pipeline"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "requests>=2.31.0",
+    "jsonschema>=4.20.0",
+    "python-dotenv>=1.0.0",
+    "pymupdf>=1.24.0",
+    "tqdm>=4.66.0",
+    "psutil>=5.9.0",
+]
+
+[project.scripts]
+uzbek-worker = "uzbek_corpus.pipeline.correction_worker:cli"
+uzbek-monitor = "uzbek_corpus.pipeline.monitor:main"
+uzbek-orchestrator = "uzbek_corpus.pipeline.orchestrator:cli"
+uzbek-sync-recovery = "uzbek_corpus.pipeline.recovery_sync:cli"
+uzbek-build-dataset = "uzbek_corpus.pipeline.dataset_builder:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
