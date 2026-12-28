@@ -44,7 +44,10 @@ QUALITY_DB = ROOT / "checkpoints/quality_pipeline_v1.sqlite"
 QUALITY_LOCK = ROOT / "checkpoints/quality_pipeline.lock"
 QUALITY_CANDIDATES_DIR = ROOT / "processed/quality_candidates_v1"
 
-CORRECTION_OUTPUT = ROOT / "processed/qwen_production_v7_4pages"
+LEGACY_CORRECTION_OUTPUT = ROOT / "processed/qwen_production_v7_4pages"
+# New correction results can be written to another volume (absolute paths are
+# stored in correction_jobs.output_path, which every downstream reader uses).
+CORRECTION_OUTPUT = Path(os.environ.get("UZBEK_CORPUS_CORRECTION_OUTPUT", str(LEGACY_CORRECTION_OUTPUT)))
 TEXT_RECOVERY_OUTPUT = ROOT / "processed/qwen_recovery_production"
 VISION_RECOVERY_OUTPUT = ROOT / "processed/qwen_vision_recovery"
 SOURCE_EVIDENCE_OUTPUT = ROOT / "processed/source_evidence"

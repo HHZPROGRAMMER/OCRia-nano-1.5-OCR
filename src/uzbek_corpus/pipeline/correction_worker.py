@@ -17,6 +17,7 @@ from uzbek_corpus.config import (
     ALLOWED_MODEL,
     ALLOWED_MODEL_DISPLAY,
     CORRECTION_OUTPUT,
+    LEGACY_CORRECTION_OUTPUT,
     DB,
     DEFAULT_CONCURRENCY,
     INITIAL_CONCURRENCY,
@@ -35,11 +36,12 @@ from uzbek_corpus.config import (
 from uzbek_corpus.db import connect_rw, exclusive_lock
 from uzbek_corpus.inference_concurrency import CORRECTION_SLOTS
 from uzbek_corpus.model_guard import UnauthorizedModelError, get_blocked_request_count, validate_model
-from uzbek_corpus.qwen_client import RequestFailure, check_api_health, correct_pages
+from uzbek_corpus.qwen_client import RECENT_REQUEST_LATENCIES, RequestFailure, check_api_health, correct_pages
 from uzbek_corpus.storage import atomic_json, load_ocr
 from uzbek_corpus.validators.layout_analyzer import analyze_layout
 from uzbek_corpus.validators.layout_preprocessor import preprocess_page
 from uzbek_corpus.validators.quality_gate import validate_output
+from uzbek_corpus.text_integrity import sanitize_input_text
 from uzbek_corpus.validators.text_normalizer import (
     detect_poetry_or_columns,
     validate_latex_formulas,
@@ -138,6 +140,12 @@ def process_job(job):
 
     try:
         cached = _try_load_valid_result(final_path, job_id, expected_page_ids)
+        if cached is None and CORRECTION_OUTPUT != LEGACY_CORRECTION_OUTPUT:
+            # Resume a result already written at the legacy location instead of re-requesting it.
+            cached = _try_load_valid_result(
+                LEGACY_CORRECTION_OUTPUT / job_id[:2] / job_id / "result.json",
+                job_id, expected_page_ids,
+            )
         if cached is not None:
             return cached
 
@@ -161,7 +169,11 @@ def process_job(job):
             page_text_for_model = _strip_single_column_liteparse_padding(
                 cleaned["text"], analysis["layout"]
             )
+            page_text_for_model, char_changes = sanitize_input_text(page_text_for_model)
             entry = {"page": page_id, "text": page_text_for_model}
+            if char_changes:  # request copy only; OCR source files are unchanged
+                artifacts.append({"page": page_id, "type": "INPUT_CHARACTER_REPLACED",
+                                  "changes": char_changes[:50], "count": len(char_changes)})
 
             layout_metadata.append({
                 "page": page_id,
@@ -277,7 +289,14 @@ def process_job(job):
                 "resumed_from_disk", "metrics",
             }
         }
-        atomic_json(final_path, persisted, fsync=True)
+        try:
+            atomic_json(final_path, persisted, fsync=True)
+        except (UnicodeError, ValueError, TypeError, OSError) as error:
+            # Never let one unserializable result stop the worker; the raw response stays on disk.
+            result["status"] = "failed" if job["attempts"] >= MAX_ATTEMPTS else "pending"
+            result["error"] = f"PERSIST_ERROR:{type(error).__name__}: {str(error)[:140]}"
+            result["consume_attempt"] = True
+            result["output_path"] = job.get("output_path")
     else:
         if result["consume_attempt"]:
             failure_path = attempt_dir / "failure.json"
@@ -539,6 +558,15 @@ def main(
         s = sorted(recent_latencies)
         return s[int(len(s) * 0.95)]
 
+    def p95_request_latency():
+        # Backend overload signal for ramp-up: per-request latency of completed
+        # streams. Falls back to job latency until enough samples exist.
+        samples = list(RECENT_REQUEST_LATENCIES)
+        if len(samples) < 20:
+            return p95_recent_latency()
+        samples.sort()
+        return samples[int(len(samples) * 0.95)]
+
     CORRECTION_OUTPUT.mkdir(parents=True, exist_ok=True)
 
     with connect_rw(DB) as conn:
@@ -592,6 +620,10 @@ def main(
                         last_disk_check = now_m
                         if shutil.disk_usage(ROOT).free < MIN_FREE_DISK_BYTES:
                             stop_reason = "SSD free space below 10 GiB"
+                            print(f"STOP: {stop_reason}", flush=True)
+                            shutdown_requested = True
+                        elif shutil.disk_usage(CORRECTION_OUTPUT).free < MIN_FREE_DISK_BYTES:
+                            stop_reason = f"Correction output volume free space below 10 GiB ({CORRECTION_OUTPUT})"
                             print(f"STOP: {stop_reason}", flush=True)
                             shutdown_requested = True
 
@@ -706,7 +738,18 @@ def main(
 
                     for future in done:
                         job = in_flight.pop(future)
-                        result = future.result()
+                        try:
+                            result = future.result()
+                        except Exception as error:  # isolate: one job must not stop all 48 slots
+                            result = {
+                                "job_id": job["job_id"],
+                                "status": "failed" if job["attempts"] >= MAX_ATTEMPTS else "pending",
+                                "consume_attempt": True,
+                                "output_path": job.get("output_path"),
+                                "input_tokens": 0, "output_tokens": 0, "elapsed_seconds": 0,
+                                "error": f"WORKER_EXCEPTION:{type(error).__name__}: {str(error)[:150]}",
+                            }
+                            print(f"[isolated] job {job['job_id'][:12]} raised {type(error).__name__}", flush=True)
 
                         for k, v in result.get("metrics", {}).items():
                             api_metrics[k] += v
@@ -754,7 +797,7 @@ def main(
                             now_ep = time.time()
                             w_span = max(min(time.perf_counter() - started, 60.0), 1.0)
                             cur_pps = sum(c[1] for c in recent_completions if now_ep - c[0] <= 60.0) / w_span
-                            if controller.record_success(p95_recent_latency(), current_pps=cur_pps):
+                            if controller.record_success(p95_request_latency(), current_pps=cur_pps):
                                 print(
                                     f"[ADAPTIVE] Concurrency increased to {controller.target} "
                                     f"(1m throughput={cur_pps:.3f} p/s)",
