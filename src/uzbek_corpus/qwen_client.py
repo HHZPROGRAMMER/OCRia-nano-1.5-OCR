@@ -2,9 +2,13 @@ import json
 import re
 import threading
 import time
+from collections import deque
 from datetime import datetime, timezone
 
 import jsonschema
+
+from uzbek_corpus.loop_detection import detect_loop
+from uzbek_corpus.text_integrity import output_unicode_problems
 import requests
 from requests.adapters import HTTPAdapter
 
@@ -25,6 +29,10 @@ from uzbek_corpus.model_guard import (
 from uzbek_corpus.storage import atomic_json
 
 _LOCAL = threading.local()
+# Per-request latency of completed (non-aborted) HTTP 200 streams. Used by the
+# adaptive controller as its backend-overload signal; job latency also includes
+# in-job retries and splits, which are not backend overload.
+RECENT_REQUEST_LATENCIES = deque(maxlen=500)
 _AUDIT_LOCK = threading.Lock()
 # Genuine degeneration loop detectors (NEVER false-trigger on 10-space indentation,
 # Markdown table separators `|---|`, ToC dot leaders `......`, or fill-in blanks `______`!)
@@ -211,6 +219,7 @@ def request_qwen(pages, directory, label, usage, metrics, validate_fn, depth=0, 
     # ~1.7x-2.0x faithful output headroom while cutting worst-case runaway loop latency in half.
     dyn_max_tokens = min(MAX_TOKENS, max(4096, int(input_chars * 0.85) + 2048))
     max_expected_out_chars = max(5500, int(input_chars * 2.25) + 1500)
+    loop_source = "\n".join(p.get("text") or "" for p in pages)  # LOOP-v2: repeats present in the source are not loops
     is_retry = (depth > 0) or (attempt >= 2)
     payload = {
         "model": model_id,
@@ -358,7 +367,7 @@ def request_qwen(pages, directory, label, usage, metrics, validate_fn, depth=0, 
                                 break
                             if checked_len >= 120:
                                 checked_len = 0
-                                loop_r = has_true_degeneration_loop(tail_buf)
+                                loop_r = detect_loop(tail_buf, loop_source)
                                 if loop_r:
                                     aborted_loop_reason = loop_r
                                     break
@@ -379,7 +388,7 @@ def request_qwen(pages, directory, label, usage, metrics, validate_fn, depth=0, 
             c0 = (data.get("choices") or [{}])[0]
             finish_reason = c0.get("finish_reason")
             raw_content = (c0.get("message") or {}).get("content") or ""
-            aborted_loop_reason = has_true_degeneration_loop(raw_content)
+            aborted_loop_reason = detect_loop(raw_content, loop_source)
     except requests.Timeout as error:
         metrics["timeouts"] += 1
         _append_inference_audit(model_id, served_model, 200, "timeout", time.perf_counter() - t_req0, in_tok, out_tok, error="StreamReadTimeout")
@@ -420,16 +429,21 @@ def request_qwen(pages, directory, label, usage, metrics, validate_fn, depth=0, 
             http_status=200,
         )
 
+    RECENT_REQUEST_LATENCIES.append(req_lat)
+
     try:
         _append_inference_audit(model_id, served_model, 200, "success", req_lat, in_tok, out_tok, finish_reason=finish_reason)
         if finish_reason != "stop":
             raise ValueError("INCOMPLETE_GENERATION")
 
-        loop_r = has_true_degeneration_loop(raw_content or "")
+        loop_r = detect_loop(raw_content or "", loop_source)
         if loop_r:
             raise ValueError(f"DEGENERATION_LOOP_DETECTED:{loop_r}")
 
         corrected = json.loads(raw_content)
+        bad_unicode = output_unicode_problems(corrected)
+        if bad_unicode:  # e.g. a mis-escaped LaTeX backslash decoded as "\\udddd"
+            raise ValueError(f"INVALID_UNICODE_SURROGATE:{bad_unicode[0]['codepoint']}@{bad_unicode[0]['path']}")
         validate_fn(pages, corrected)
         return corrected
     except (
